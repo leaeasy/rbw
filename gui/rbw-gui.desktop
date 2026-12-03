@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Bitwarden
+Comment=Browse your rbw password vault
+Exec=rbw-gui
+Icon=rbw-gui
+Terminal=false
+Categories=Utility;Security;
+Keywords=rbw;password;vault;
+StartupWMClass=rbw-gui
+Actions=Search;
+
+[Desktop Action Search]
+Name=Search Passwords
+Name[zh_CN]=搜索密码
+Exec=rbw-gui --search
+Icon=system-search

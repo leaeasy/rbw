@@ -34,9 +34,152 @@ use chacha20poly1305::{
     aead::{AeadCore, Buffer, KeyInit},
     AeadInPlace, XChaCha20Poly1305, XNonce,
 };
+use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 
 pub const KEK_LEN: usize = 32;
+
+/// The plain backend's machine-bound encrypted PIN and local secret. This is a
+/// convenience feature, not a substitute for an OS keyring: the machine ID
+/// and salt are stored or readable on the same host.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct StoredPin {
+    version: u8,
+    #[serde(with = "base64")]
+    salt: [u8; 16],
+    #[serde(with = "base64")]
+    nonce: [u8; 24],
+    #[serde(with = "base64")]
+    ciphertext: std::vec::Vec<u8>,
+}
+
+pub fn encrypt_stored_pin(
+    pin: &Password,
+    local_secret: &Vec,
+) -> anyhow::Result<StoredPin> {
+    let machine_id = machine_id()?;
+    encrypt_stored_pin_with_id(pin, local_secret, machine_id.as_bytes())
+}
+
+fn encrypt_stored_pin_with_id(
+    pin: &Password,
+    local_secret: &Vec,
+    machine_id: &[u8],
+) -> anyhow::Result<StoredPin> {
+    use chacha20poly1305::aead::AeadCore;
+    use chacha20poly1305::KeyInit;
+
+    anyhow::ensure!(
+        local_secret.data().len() == 32,
+        "invalid local secret length"
+    );
+    anyhow::ensure!(
+        !pin.password().is_empty() && pin.password().len() <= 4000,
+        "invalid PIN length"
+    );
+
+    let mut salt = [0; 16];
+    OsRng.fill_bytes(&mut salt);
+    let mut key = zeroize::Zeroizing::new([0; 32]);
+    derive_stored_pin_key(machine_id, &salt, &mut key)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref())?;
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let mut plaintext = Vec::new();
+    plaintext.extend(local_secret.data().iter().copied());
+    plaintext.extend(pin.password().iter().copied());
+    cipher
+        .encrypt_in_place(
+            &nonce,
+            stored_pin_context().as_bytes(),
+            &mut plaintext,
+        )
+        .map_err(|_| anyhow::anyhow!("could not encrypt plain PIN"))?;
+    Ok(StoredPin {
+        version: 1,
+        salt,
+        nonce: nonce.into(),
+        ciphertext: plaintext.data().to_vec(),
+    })
+}
+
+pub fn decrypt_stored_pin(
+    stored: &StoredPin,
+) -> anyhow::Result<(Password, Vec)> {
+    let machine_id = machine_id()?;
+    decrypt_stored_pin_with_id(stored, machine_id.as_bytes())
+}
+
+fn decrypt_stored_pin_with_id(
+    stored: &StoredPin,
+    machine_id: &[u8],
+) -> anyhow::Result<(Password, Vec)> {
+    use chacha20poly1305::KeyInit;
+
+    anyhow::ensure!(stored.version == 1, "unsupported plain PIN version");
+    anyhow::ensure!(
+        (49..=4048).contains(&stored.ciphertext.len()),
+        "invalid plain PIN ciphertext length"
+    );
+    let mut key = zeroize::Zeroizing::new([0; 32]);
+    derive_stored_pin_key(machine_id, &stored.salt, &mut key)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref())?;
+    let nonce = XNonce::from(stored.nonce);
+    let mut plaintext = Vec::new();
+    plaintext.extend(stored.ciphertext.iter().copied());
+    cipher
+        .decrypt_in_place(
+            &nonce,
+            stored_pin_context().as_bytes(),
+            &mut plaintext,
+        )
+        .map_err(|_| anyhow::anyhow!("plain PIN authentication failed"))?;
+    let mut secret = Vec::new();
+    secret.extend(plaintext.data()[..32].iter().copied());
+    let mut pin = Vec::new();
+    pin.extend(plaintext.data()[32..].iter().copied());
+    Ok((Password::new(pin), secret))
+}
+
+fn derive_stored_pin_key(
+    machine_id: &[u8],
+    salt: &[u8; 16],
+    output: &mut [u8; 32],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!machine_id.is_empty(), "machine identifier is empty");
+    let params = argon2::Params::new(8 * 1024, 2, 1, Some(32))
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let argon = Argon2::new_with_secret(
+        machine_id,
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        params,
+    )
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    argon
+        .hash_password_into(b"rbw plain PIN", salt, output)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    Ok(())
+}
+
+fn machine_id() -> anyhow::Result<zeroize::Zeroizing<std::string::String>> {
+    for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        if let Ok(id) = std::fs::read_to_string(path) {
+            let id = id.trim();
+            if !id.is_empty() {
+                return Ok(zeroize::Zeroizing::new(id.to_owned()));
+            }
+        }
+    }
+    // rbw's persistent device ID is a fallback on systems without the Linux
+    // machine-id files. It binds the remembered PIN to this rbw installation.
+    let id = std::fs::read_to_string(crate::dirs::device_id_file())?;
+    anyhow::ensure!(!id.trim().is_empty(), "machine identifier is empty");
+    Ok(zeroize::Zeroizing::new(id.trim().to_owned()))
+}
+
+fn stored_pin_context() -> String {
+    format!("rbw-plain-pin|version=1|profile={}", crate::dirs::profile())
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct WrappedKey {
@@ -52,10 +195,16 @@ impl WrappedKey {
     pub fn bytes(&self) -> &[u8] {
         self.wrapped_keys.as_slice()
     }
-    pub fn new(wrapped_keys: std::vec::Vec<u8>, nonce: XNonce, context: String) -> Self {
+    pub fn new(
+        wrapped_keys: std::vec::Vec<u8>,
+        nonce: XNonce,
+        context: String,
+    ) -> Self {
         Self {
             wrapped_keys,
-            nonce: (*nonce.as_slice()).try_into().expect("XNonce is defined to be 24 bytes"),
+            nonce: (*nonce.as_slice())
+                .try_into()
+                .expect("XNonce is defined to be 24 bytes"),
             context,
         }
     }
@@ -231,13 +380,14 @@ pub fn unwrap_dek<S: ::std::hash::BuildHasher>(
     wrapped_keys: &WrappedKey,
     wrapped_org_keys: &HashMap<String, WrappedKey, S>,
 ) -> Result<(Keys, HashMap<String, Keys>)> {
-    let cipher = XChaCha20Poly1305::new_from_slice(pin_key.data()).map_err(
-        |_| Error::PinError {
+    let cipher =
+        XChaCha20Poly1305::new_from_slice(pin_key.data()).map_err(|_| {
+            Error::PinError {
             message:
                 "invalid keylen; couldn't initialize chacha20poly1305 cipher"
                     .into(),
-        },
-    )?;
+        }
+        })?;
 
     let keys = unwrap_single_key(&cipher, wrapped_keys)?;
 
@@ -290,9 +440,13 @@ mod tests {
         vec
     }
 
-    fn concat_key_bytes(a: &[u8], b: &[u8]) -> zeroize::Zeroizing<std::vec::Vec<u8>> {
-        let mut out =
-            zeroize::Zeroizing::new(std::vec::Vec::with_capacity(a.len() + b.len()));
+    fn concat_key_bytes(
+        a: &[u8],
+        b: &[u8],
+    ) -> zeroize::Zeroizing<std::vec::Vec<u8>> {
+        let mut out = zeroize::Zeroizing::new(std::vec::Vec::with_capacity(
+            a.len() + b.len(),
+        ));
         out.extend_from_slice(a);
         out.extend_from_slice(b);
         out
@@ -340,5 +494,44 @@ mod tests {
             concat_key_bytes(key.enc_key(), key.mac_key())
         };
         assert_eq!(key_to_test_raw2.as_slice(), &key_content)
+    }
+
+    #[test]
+    fn plain_pin_is_authenticated_and_machine_bound() {
+        let pin = Password::new(create_vec(b"1234"));
+        let secret = create_vec(&[0x5a; 32]);
+        let encrypted =
+            encrypt_stored_pin_with_id(&pin, &secret, b"test-machine-id")
+                .unwrap();
+        let serialized = serde_json::to_string(&encrypted).unwrap();
+        let mut encrypted: StoredPin =
+            serde_json::from_str(&serialized).unwrap();
+        assert_eq!(
+            decrypt_stored_pin_with_id(&encrypted, b"test-machine-id")
+                .unwrap()
+                .0
+                .password(),
+            b"1234"
+        );
+        assert_eq!(
+            decrypt_stored_pin_with_id(&encrypted, b"test-machine-id")
+                .unwrap()
+                .1
+                .data(),
+            secret.data()
+        );
+        let again =
+            encrypt_stored_pin_with_id(&pin, &secret, b"test-machine-id")
+                .unwrap();
+        assert_ne!(again.salt, encrypted.salt);
+        assert_ne!(again.nonce, encrypted.nonce);
+        assert!(decrypt_stored_pin_with_id(&encrypted, b"another-machine")
+            .is_err());
+        encrypted.ciphertext[0] ^= 1;
+        assert!(decrypt_stored_pin_with_id(&encrypted, b"test-machine-id")
+            .is_err());
+        encrypted.version = 2;
+        assert!(decrypt_stored_pin_with_id(&encrypted, b"test-machine-id")
+            .is_err());
     }
 }

@@ -49,9 +49,11 @@ impl PinBackend for KeyringPinBackend {
 #[cfg(target_os = "linux")]
 fn update_kwallet_attributes(entry: &Entry) -> keyring::Result<()> {
     // KWallet's compatibility API maps server/user to folder/entry names.
+    // Keep the Secret Service identity (service/username) as `rbw` so existing
+    // credentials are found, while migrating the KWallet-visible folder name.
     let profile = crate::dirs::profile();
     let attributes = std::collections::HashMap::from([
-        ("server", "rbw"),
+        ("server", "Bitwarden"),
         ("user", profile.as_str()),
         ("type", "plaintext"),
     ]);

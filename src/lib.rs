@@ -2,6 +2,7 @@ pub mod actions;
 pub mod api;
 pub mod base64;
 pub mod cipherstring;
+pub mod client;
 pub mod config;
 pub mod db;
 pub mod dirs;
@@ -13,7 +14,9 @@ pub mod locked;
 pub mod pinentry;
 mod prelude;
 pub mod protocol;
+pub mod totp;
 pub mod pwgen;
 pub mod wordlist;
+pub mod vault;
 #[cfg(feature = "pin")]
 pub mod pin;

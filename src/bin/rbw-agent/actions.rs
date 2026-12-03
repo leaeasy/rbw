@@ -383,35 +383,50 @@ async fn unlock_state(
             // Try PIN unlock first if PIN is configured
             let config = rbw::config::Config::load_async().await?;
             if let Some(_pin_config) = &config.pin_config {
-                match rbw::pin::flow::load_pin_state() {
-                    Ok(pin_state) => {
-                        let pin = rbw::pinentry::getpin(
-                            &config.pinentry,
-                            "PIN",
-                            &format!(
-                                "Unlock the local database for '{}'",
-                                rbw::dirs::profile()
-                            ),
-                            None,
-                            environment,
-                            true,
+                if let Ok(pin_state) = rbw::pin::flow::load_pin_state() {
+                    let pin = if matches!(
+                        pin_state.backend,
+                        rbw::pin::backend::Backend::Plain
+                    ) {
+                        let recovered = pin_state
+                            .stored_pin()
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "plain PIN envelope is missing"
+                                )
+                            })
+                            .and_then(rbw::pin::crypto::decrypt_stored_pin);
+                        recovered.ok().map(|(pin, _local_secret)| pin)
+                    } else {
+                        Some(
+                            rbw::pinentry::getpin(
+                                &config.pinentry,
+                                "PIN",
+                                &format!(
+                                    "Unlock the local database for '{}'",
+                                    rbw::dirs::profile()
+                                ),
+                                None,
+                                environment,
+                                true,
+                            )
+                            .await
+                            .context("failed to read PIN from pinentry")?,
                         )
-                        .await
-                        .context("failed to read PIN from pinentry")?;
-
-                        match rbw::pin::flow::unlock_with_pin(Some(&pin), &pin_state, config) {
-                            Ok((keys, org_keys)) => {
-                                unlock_success(state, keys, org_keys).await?;
-                                return Ok(());
-                            }
-                            Err(_) => {
-                                // PIN unlock failed, fall through to master password
-                            }
+                    };
+                    if let Some(pin) = pin {
+                        if let Ok((keys, org_keys)) =
+                            rbw::pin::flow::unlock_with_pin(
+                                Some(&pin),
+                                &pin_state,
+                                &config,
+                            )
+                        {
+                            unlock_success(state, keys, org_keys).await?;
+                            return Ok(());
                         }
                     }
-                    Err(_) => {
-                        // PIN not configured, fall through to master password
-                    }
+                    // Missing or invalid PIN state falls through to master password.
                 }
             }
         }
@@ -882,16 +897,18 @@ pub async fn pin_register(
     let pin = if empty_pin {
         None
     } else {
-        Some(rbw::pinentry::getpin(
-            &config.pinentry,
-            "PIN",
-            "Enter PIN for quick unlock",
-            None,
-            environment,
-            true,
+        Some(
+            rbw::pinentry::getpin(
+                &config.pinentry,
+                "PIN",
+                "Enter PIN for quick unlock",
+                None,
+                environment,
+                true,
+            )
+            .await
+            .context("failed to read PIN from pinentry")?,
         )
-        .await
-        .context("failed to read PIN from pinentry")?)
     };
 
     rbw::pin::flow::register(

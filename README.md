@@ -68,6 +68,10 @@ program is installed (to display password prompts).
 
 ## Configuration
 
+An optional GPUI desktop client is available in [`gui/`](gui/README.md).
+Build it with `cargo build --locked -p rbw-gui`; it shares the CLI's account,
+encrypted database, and agent, with a compact read-only vault interface.
+
 Configuration options are set using the `rbw config` command. Available
 configuration options:
 
@@ -143,10 +147,22 @@ Uses [age](https://github.com/FiloSottile/age) encryption with plugin-based iden
 
 Uses your operating system's native keyring (macOS Keychain, Windows Credential Manager, or Linux Secret Service).
 
+On Linux, the KWallet compatibility folder is named `Bitwarden`. Existing Secret Service credentials are migrated to this display name when the PIN backend next reads or writes the local secret; the credential's internal `rbw` identity is retained so PIN unlock continues to find it.
+
 **Setup:**
 ```sh
 rbw pin set --backend os-keyring
 ```
+
+#### `plain` Backend
+
+Stores the PIN and the random local secret together in an authenticated encrypted envelope inside `rbw-pin-state.json`, without requiring Keyring or age:
+
+```sh
+rbw pin set --backend plain
+```
+
+The envelope uses Argon2id (8 MiB, two iterations, one lane), a random 16-byte salt, and XChaCha20-Poly1305 with a random 24-byte nonce. The version and current profile are bound as authenticated context. Linux machine-id is used, falling back to rbw's existing device ID on systems without machine-id. AEAD authentication must succeed before the recovered PIN enters the existing PIN verification flow. Empty PINs are rejected. The state file is atomically replaced with permissions `0600`; clearing PIN removes it. Changing the machine ID prevents recovery, so keep the master password available. This is convenience-grade protection: the machine identifier is not a secret, and a local attacker with the state file and machine ID can recover the PIN. Keyring and age retain their existing behavior and do not store a PIN copy.
 
 ### Usage
 

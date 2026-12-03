@@ -91,7 +91,7 @@ impl PinBackend for AgePinBackend {
         fs::set_permissions(temp_file.path(), fs::Permissions::from_mode(0o600))?;
 
         let encryptor = age::Encryptor::with_recipients(std::iter::once(recipient.as_ref()))?;
-        
+
         let mut writer = encryptor.wrap_output(temp_file.as_file_mut())?;
         writer.write_all(local_secret.data())?;
         writer.finish()?;
@@ -130,7 +130,7 @@ fn age_identity(
                 std::slice::from_ref(&identity),
                 age::NoCallbacks,
             ).context("Failed to initialize age plugin identity")?;
-            
+
             let rec_plugin = plugin::RecipientPluginV1::new(
                 identity.plugin(),
                 &[], // no extra recipients

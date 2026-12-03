@@ -3,10 +3,7 @@
 pub enum Pin {
     #[command(about = "Set up the PIN for local unlock")]
     Set {
-        #[arg(
-            long,
-            default_value_t = false
-        )]
+        #[arg(long, default_value_t = false)]
         /// Whether to allow using an empty pin.
         ///
         /// Only recommended for a device + user input bound local secret

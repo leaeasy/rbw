@@ -19,12 +19,15 @@ pub fn status() -> anyhow::Result<()> {
 
     let mut backend_msg = String::new();
     if let Ok(pin_state) = load_pin_state() {
-        let backend = pin_state.backend;
-        let backend_name = match backend {
+        let backend_name = match &pin_state.backend {
             Backend::Age => "age",
             Backend::OSKeyring => "keyring",
+            Backend::Plain => "plain",
         };
         backend_msg.push_str(format!("Backend: {backend_name}").as_str());
+        if matches!(pin_state.backend, Backend::Plain) {
+            backend_msg.push_str("\nPIN recovery: machine-bound AEAD");
+        }
     }
     let parts = [enabled_msg, backend_msg];
     let msg = parts.join("\n");
@@ -35,22 +38,24 @@ pub fn status() -> anyhow::Result<()> {
 pub fn unlock_with_pin(
     pin: Option<&Password>,
     pin_state: &PinState,
-    config: Config,
+    config: &Config,
 ) -> error::Result<(Keys, HashMap<String, Keys>)> {
     let (wrapped_key, wrapped_org_keys, salt, kdf_params, _, backend) =
         pin_state.unpack().map_err(|_| Error::PinError {
             message: "couldn't deserialize pin state".into(),
         })?;
 
-    let pin_config = config.pin_config.ok_or_else(|| Error::PinError {
-        message: "pin config not set".to_string(),
-    })?;
-    let local_secret =
-        backend.retrieve_local_secret(&pin_config).map_err(|e| {
-            Error::PinError {
-                message: format!("couldn't retrieve local secret: {}", e).into(),
-            }
+    let pin_config =
+        config.pin_config.as_ref().ok_or_else(|| Error::PinError {
+            message: "pin config not set".to_string(),
         })?;
+    let local_secret = match backend {
+        Backend::Plain => pin::backend::plain::retrieve_from_state(pin_state),
+        _ => backend.retrieve_local_secret(pin_config),
+    }
+    .map_err(|e| Error::PinError {
+        message: format!("couldn't retrieve local secret: {e}"),
+    })?;
 
     let kek = pin::crypto::derive_kek_from_pin(
         pin,
@@ -72,6 +77,11 @@ pub fn register<S: ::std::hash::BuildHasher>(
     config: &mut Config,
     backend: Backend,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !matches!(backend, Backend::Plain)
+            || pin.is_some_and(|pin| !pin.password().is_empty()),
+        "plain backend requires a nonempty PIN"
+    );
     let pin_config = config.pin_config.get_or_insert_with(Default::default);
     if matches!(backend, Backend::OSKeyring) {
         pin_config
@@ -83,8 +93,10 @@ pub fn register<S: ::std::hash::BuildHasher>(
     backend.store_local_secret(&local_secret, pin_config)?;
 
     let default_kdf_params = Argon2Params::new();
-    let kdf_params =
-        pin_config.kdf_params.as_ref().unwrap_or(&default_kdf_params);
+    let kdf_params = pin_config
+        .kdf_params
+        .as_ref()
+        .unwrap_or(&default_kdf_params);
 
     let salt = SaltString::generate(&mut OsRng);
     let kek = pin::crypto::derive_kek_from_pin(
@@ -97,6 +109,14 @@ pub fn register<S: ::std::hash::BuildHasher>(
     let (wrapped_keys, wrapped_org_keys) =
         pin::crypto::wrap_dek(&kek, keys, org_keys)?;
 
+    let stored_pin = if matches!(backend, Backend::Plain) {
+        pin.map(|pin| {
+            crate::pin::crypto::encrypt_stored_pin(pin, &local_secret)
+        })
+        .transpose()?
+    } else {
+        None
+    };
     let state_to_save = PinState::new(
         wrapped_keys,
         wrapped_org_keys,
@@ -104,9 +124,10 @@ pub fn register<S: ::std::hash::BuildHasher>(
         kdf_params.clone(),
         pin.is_none(),
         backend,
+        stored_pin,
     )?;
 
-    state_to_save.write_to_file(dirs::pin_state_file())?;
+    state_to_save.write_to_file(&dirs::pin_state_file())?;
 
     pin_config.enable_pin = true;
     config.save().context("saving PIN configuration")?;
@@ -146,4 +167,74 @@ pub fn load_pin_state() -> anyhow::Result<PinState> {
     let pin_state = PinState::read_from_file(dirs::pin_state_file())?;
 
     Ok(pin_state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(data: &[u8]) -> Vec {
+        let mut value = Vec::new();
+        value.extend(data.iter().copied());
+        value
+    }
+
+    #[test]
+    fn plain_state_recovers_pin_then_uses_existing_unlock_flow() {
+        let pin = Password::new(bytes(b"2468"));
+        let local_secret = bytes(&[0xa5; 32]);
+        let keys = Keys::new(bytes(&[0x5a; 64]));
+        let org_keys = HashMap::from([("org".to_owned(), keys.clone())]);
+        let params = Argon2Params {
+            memory: 128,
+            iterations: 1,
+            parallelism: 1,
+        };
+        let salt = SaltString::generate(&mut OsRng);
+        let kek = pin::crypto::derive_kek_from_pin(
+            Some(&pin),
+            &local_secret,
+            &salt,
+            &params,
+        )
+        .unwrap();
+        let (wrapped, wrapped_orgs) =
+            pin::crypto::wrap_dek(&kek, &keys, &org_keys).unwrap();
+        let stored =
+            pin::crypto::encrypt_stored_pin(&pin, &local_secret).unwrap();
+        let state = PinState::new(
+            wrapped,
+            wrapped_orgs,
+            &salt,
+            params,
+            false,
+            Backend::Plain,
+            Some(stored),
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        state.write_to_file(&path).unwrap();
+        let state = PinState::read_from_file(path).unwrap();
+        let (recovered, _) =
+            pin::crypto::decrypt_stored_pin(state.stored_pin().unwrap())
+                .unwrap();
+        let (actual, orgs) =
+            unlock_with_pin(Some(&recovered), &state, &Config::default())
+                .unwrap();
+        assert_eq!(actual.enc_key(), keys.enc_key());
+        assert_eq!(actual.mac_key(), keys.mac_key());
+        assert_eq!(orgs["org"].enc_key(), keys.enc_key());
+        let wrong = Password::new(bytes(b"wrong"));
+        assert!(unlock_with_pin(Some(&wrong), &state, &Config::default())
+            .is_err());
+        assert!(register(
+            &keys,
+            &org_keys,
+            None,
+            &mut Config::default(),
+            Backend::Plain
+        )
+        .is_err());
+    }
 }
