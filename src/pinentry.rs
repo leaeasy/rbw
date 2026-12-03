@@ -12,7 +12,123 @@ pub async fn getpin(
     environment: &crate::protocol::Environment,
     grab: bool,
 ) -> Result<crate::locked::Password> {
+    if pinentry != "auto" {
+        return getpin_with_program(
+            pinentry,
+            prompt,
+            desc,
+            err,
+            environment,
+            grab,
+            false,
+        )
+        .await;
+    }
+
+    let candidates = pinentry_candidates(environment)?;
+    getpin_from_candidates(&candidates, prompt, desc, err, environment, grab)
+        .await
+}
+
+async fn getpin_from_candidates(
+    candidates: &[(&str, bool)],
+    prompt: &str,
+    desc: &str,
+    err: Option<&str>,
+    environment: &crate::protocol::Environment,
+    grab: bool,
+) -> Result<crate::locked::Password> {
+    let mut last_error = None;
+    for &(program, terminal) in candidates {
+        match getpin_with_program(
+            program,
+            prompt,
+            desc,
+            err,
+            environment,
+            grab,
+            terminal,
+        )
+        .await
+        {
+            Ok(value) => return Ok(value),
+            Err(error) if can_retry_pinentry(&error) => {
+                log::debug!("pinentry {program} unavailable: {error}");
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| Error::PinentryErrorMessage {
+        error: "no usable pinentry program found".to_string(),
+    }))
+}
+
+fn pinentry_candidates(
+    environment: &crate::protocol::Environment,
+) -> Result<Vec<(&'static str, bool)>> {
+    let env_vars = environment.env_vars();
+    let has_env = |name: &str| {
+        env_vars
+            .get(std::ffi::OsStr::new(name))
+            .is_some_and(|value| !value.is_empty())
+    };
+    let has_tty = environment.tty().is_some_and(|tty| !tty.is_empty());
+    let remote = has_env("SSH_CONNECTION") || has_env("SSH_TTY");
+    let graphical = has_env("DISPLAY") || has_env("WAYLAND_DISPLAY");
+
+    if has_tty && remote {
+        return Ok(vec![("pinentry-curses", true), ("pinentry", true)]);
+    }
+    if graphical {
+        let mut candidates =
+            vec![("pinentry-qt", false), ("pinentry", false)];
+        if has_tty {
+            candidates.push(("pinentry-curses", true));
+        }
+        return Ok(candidates);
+    }
+    if has_tty {
+        return Ok(vec![("pinentry-curses", true), ("pinentry", true)]);
+    }
+    Err(Error::PinentryErrorMessage {
+        error: "pinentry=auto requires a graphical display or a terminal; \
+                run from an interactive terminal or set RBW_TTY"
+            .to_string(),
+    })
+}
+
+fn can_retry_pinentry(error: &Error) -> bool {
+    match error {
+        Error::Spawn { source } => {
+            source.kind() == std::io::ErrorKind::NotFound
+        }
+        Error::PinentryErrorMessage { error } => {
+            let error = error.to_ascii_lowercase();
+            [
+                "cannot open display",
+                "could not open display",
+                "could not connect to display",
+                "failed to connect to display",
+            ]
+            .iter()
+            .any(|message| error.contains(message))
+        }
+        _ => false,
+    }
+}
+
+async fn getpin_with_program(
+    pinentry: &str,
+    prompt: &str,
+    desc: &str,
+    err: Option<&str>,
+    environment: &crate::protocol::Environment,
+    grab: bool,
+    terminal: bool,
+) -> Result<crate::locked::Password> {
     let mut opts = tokio::process::Command::new(pinentry);
+    opts.kill_on_drop(true);
     opts.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped());
     let mut args = vec!["--timeout".into(), "0".into()];
@@ -26,7 +142,9 @@ pub async fn getpin(
     if let Some(display) =
         env_vars.get(std::ffi::OsString::from("DISPLAY").as_os_str())
     {
-        args.extend(["--display".into(), display.clone()]);
+        if !terminal {
+            args.extend(["--display".into(), display.clone()]);
+        }
     }
     if !grab {
         args.push("--no-global-grab".into());
@@ -41,6 +159,12 @@ pub async fn getpin(
         }
     }
     opts.envs(env_vars);
+    if terminal {
+        // Prevent the generic pinentry launcher from opening a remote GUI.
+        for name in ["DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM"] {
+            opts.env_remove(name);
+        }
+    }
 
     let mut child = opts.spawn().map_err(|source| Error::Spawn { source })?;
     // unwrap is safe because we specified stdin as piped in the command opts
@@ -204,6 +328,157 @@ fn percent_decode(buf: &mut [u8]) -> usize {
     }
 
     write_idx
+}
+
+#[cfg(test)]
+mod auto_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn environment(
+        tty: bool,
+        vars: &[(&str, &str)],
+    ) -> crate::protocol::Environment {
+        crate::protocol::Environment::new(
+            tty.then(|| "/dev/pts/1".into()),
+            vars.iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
+        )
+    }
+
+    fn script(dir: &std::path::Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(
+            &path,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn selects_from_client_environment() {
+        for display in ["DISPLAY", "WAYLAND_DISPLAY"] {
+            let env = environment(true, &[(display, ":0")]);
+            assert_eq!(
+                pinentry_candidates(&env).unwrap(),
+                vec![
+                    ("pinentry-qt", false),
+                    ("pinentry", false),
+                    ("pinentry-curses", true),
+                ]
+            );
+        }
+        for ssh in ["SSH_CONNECTION", "SSH_TTY"] {
+            let env =
+                environment(true, &[(ssh, "remote"), ("DISPLAY", ":10")]);
+            assert_eq!(
+                pinentry_candidates(&env).unwrap(),
+                vec![("pinentry-curses", true), ("pinentry", true)]
+            );
+        }
+        assert_eq!(
+            pinentry_candidates(&environment(true, &[("DISPLAY", "")]))
+                .unwrap(),
+            vec![("pinentry-curses", true), ("pinentry", true)]
+        );
+        assert_eq!(
+            pinentry_candidates(&environment(false, &[("DISPLAY", ":0")]))
+                .unwrap(),
+            vec![("pinentry-qt", false), ("pinentry", false)]
+        );
+        assert!(pinentry_candidates(&environment(false, &[])).is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_program_falls_back_and_terminal_clears_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let terminal = script(
+            dir.path(),
+            "terminal",
+            "cat >/dev/null\n\
+             test -z \"${DISPLAY-}${WAYLAND_DISPLAY-}${QT_QPA_PLATFORM-}\" || exit 1\n\
+             for arg do test \"$arg\" != --display || exit 1; done\n\
+             printf 'D 1234\\n'",
+        );
+        let env = environment(
+            true,
+            &[
+                ("DISPLAY", ":0"),
+                ("WAYLAND_DISPLAY", "wayland-0"),
+                ("QT_QPA_PLATFORM", "wayland"),
+            ],
+        );
+        assert!(getpin_from_candidates(
+            &[(missing.to_str().unwrap(), false), (&terminal, true)],
+            "PIN",
+            "Test",
+            None,
+            &env,
+            true,
+        )
+        .await
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancellation_does_not_run_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = script(
+            dir.path(),
+            "cancel",
+            "cat >/dev/null\nprintf 'ERR 83886179 Operation cancelled\\n'",
+        );
+        let error = getpin_from_candidates(
+            &[(&cancel, false), ("unused-fallback", true)],
+            "PIN",
+            "Test",
+            None,
+            &environment(true, &[]),
+            true,
+        )
+        .await;
+        assert!(matches!(error, Err(Error::PinentryCancelled)));
+    }
+
+    #[tokio::test]
+    async fn explicit_program_does_not_require_auto_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = script(
+            dir.path(),
+            "explicit",
+            "cat >/dev/null\nprintf 'D 1234\\n'",
+        );
+        assert!(getpin(
+            &program,
+            "PIN",
+            "Test",
+            None,
+            &environment(false, &[]),
+            true,
+        )
+        .await
+        .is_ok());
+    }
+
+    #[test]
+    fn only_known_availability_errors_allow_retry() {
+        assert!(can_retry_pinentry(&Error::PinentryErrorMessage {
+            error: "cannot open display :0".into(),
+        }));
+        assert!(!can_retry_pinentry(&Error::PinentryCancelled));
+        assert!(!can_retry_pinentry(&Error::Spawn {
+            source: std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied
+            ),
+        }));
+        assert!(!can_retry_pinentry(&Error::PinentryErrorMessage {
+            error: "unexpected failure".into(),
+        }));
+    }
 }
 
 #[test]

@@ -92,7 +92,15 @@ configuration options:
   this value to `0` disables this behavior. Defaults to `3600` (one hour).
 * `pinentry`: The
   [pinentry](https://www.gnupg.org/related_software/pinentry/index.html)
-  executable to use. Defaults to `pinentry`.
+  executable to use. Defaults to `pinentry`. Set it to `auto` with
+  `rbw config set pinentry auto` to choose for each request: local graphical
+  sessions prefer `pinentry-qt`, while SSH sessions with a terminal and
+  sessions without a graphical display prefer `pinentry-curses`. The system
+  `pinentry` is used if the preferred executable is missing. Graphical
+  requests can also fall back to curses when a terminal is available.
+  Cancellation does not trigger a fallback. Explicit executable names or
+  paths continue to select that program directly. For piped input, set
+  `RBW_TTY=$(tty)` before running the pipeline if terminal prompts are needed.
 
 ### Profiles
 

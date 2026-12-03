@@ -69,28 +69,22 @@ pub fn register<S: ::std::hash::BuildHasher>(
     keys: &Keys,
     org_keys: &HashMap<String, Keys, S>,
     pin: Option<&Password>,
-    config: &Config,
+    config: &mut Config,
     backend: Backend,
 ) -> anyhow::Result<()> {
-    let pin_config = config
-        .pin_config
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Pin Config not set"))?;
-
-    pin_config
-        .enable_pin
-        .then_some(())
-        .ok_or_else(|| anyhow::anyhow!("enable_pin not set in config"))?;
+    let pin_config = config.pin_config.get_or_insert_with(Default::default);
+    if matches!(backend, Backend::OSKeyring) {
+        pin_config
+            .keyring
+            .get_or_insert(crate::pin::backend::keyring::KeyringConfig {});
+    }
 
     let local_secret = generate_local_secret(OsRng);
     backend.store_local_secret(&local_secret, pin_config)?;
 
     let default_kdf_params = Argon2Params::new();
-    let kdf_params = if let Some(pin_config) = config.pin_config.as_ref() {
-        &pin_config.kdf_params.clone().unwrap_or(default_kdf_params)
-    } else {
-        &default_kdf_params
-    };
+    let kdf_params =
+        pin_config.kdf_params.as_ref().unwrap_or(&default_kdf_params);
 
     let salt = SaltString::generate(&mut OsRng);
     let kek = pin::crypto::derive_kek_from_pin(
@@ -113,6 +107,9 @@ pub fn register<S: ::std::hash::BuildHasher>(
     )?;
 
     state_to_save.write_to_file(dirs::pin_state_file())?;
+
+    pin_config.enable_pin = true;
+    config.save().context("saving PIN configuration")?;
 
     Ok(())
 }

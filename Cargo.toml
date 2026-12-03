@@ -90,6 +90,9 @@ chacha20poly1305 = { version = "0.10.1", optional = true }
 age = { version = "0.11.1", features = ["armor", "plugin"], optional = true }
 keyring = { version = "3.6.3", features = ["apple-native"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }
+
 [features]
 default = ["clipboard", "pin"]
 clipboard = ["arboard"]

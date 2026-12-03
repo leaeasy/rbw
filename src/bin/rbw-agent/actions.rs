@@ -866,7 +866,7 @@ pub async fn pin_register(
     backend: rbw::pin::backend::Backend,
     environment: &rbw::protocol::Environment,
 ) -> anyhow::Result<()> {
-    let config = rbw::config::Config::load_async().await?;
+    let mut config = rbw::config::Config::load_async().await?;
 
     let (keys, org_keys) = {
         let state_guard = state.lock().await;
@@ -894,7 +894,13 @@ pub async fn pin_register(
         .context("failed to read PIN from pinentry")?)
     };
 
-    rbw::pin::flow::register(&keys, &org_keys, pin.as_ref(), &config, backend)?;
+    rbw::pin::flow::register(
+        &keys,
+        &org_keys,
+        pin.as_ref(),
+        &mut config,
+        backend,
+    )?;
 
     respond_ack(sock).await?;
 

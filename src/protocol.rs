@@ -41,6 +41,9 @@ impl Request {
 
 // Taken from https://github.com/gpg/gnupg/blob/36dbca3e6944d13e75e96eace634e58a7d7e201d/common/session-env.c#L62-L91
 pub const ENVIRONMENT_VARIABLES: &[&str] = &[
+    // Used to prefer terminal pinentry for remote interactive sessions.
+    "SSH_CONNECTION",
+    "SSH_TTY",
     // Used to set ttytype
     "TERM",
     // The X display
