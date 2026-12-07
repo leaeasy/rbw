@@ -4,6 +4,14 @@
 **Bitwarden**. It uses the existing rbw configuration, encrypted local database,
 PIN support, and agent. It is an unofficial client.
 
+Search and filter vault entries, browse details, copy fields, reveal secrets,
+and generate TOTP codes locally. A compact password query is available with
+**Ctrl+K**, the tray menu, or `rbw-gui --search`. The Linux system tray provides
+quick access to the vault, synchronization, and locking. Settings control the
+application theme, tray appearance and click behavior, and website icons.
+
+![rbw-gui settings showing appearance, tray behavior, website icons, and security options](gui.png)
+
 Build from the repository root (tested with Rust 1.93 on Linux):
 
 ```sh

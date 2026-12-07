@@ -11,6 +11,11 @@ similar to the way that `ssh-agent` or `gpg-agent` work. This allows the client
 to be used in a much simpler way, with the background agent taking care of
 maintaining the necessary state.
 
+An optional desktop client, `rbw-gui`, provides a graphical vault browser and
+compact password search while sharing the CLI's configuration and background
+agent. See [Desktop GUI](#desktop-gui) for features, a screenshot, and build
+instructions.
+
 ## Maintenance
 
 I consider `rbw` to be essentially feature-complete for me at this point. While
@@ -66,11 +71,40 @@ With a working Rust installation, `rbw` can be installed via `cargo install
 [`pinentry`](https://www.gnupg.org/related_software/pinentry/index.en.html)
 program is installed (to display password prompts).
 
-## Configuration
+## Desktop GUI
 
-An optional GPUI desktop client is available in [`gui/`](gui/README.md).
-Build it with `cargo build --locked -p rbw-gui`; it shares the CLI's account,
-encrypted database, and agent, with a compact read-only vault interface.
+`rbw-gui` is an optional, read-only desktop client built with GPUI. It shares
+the CLI's account configuration, encrypted local database, PIN support, and
+agent, so both interfaces use the same vault and lock state.
+
+* Search entries by name, username, or URL, filter by type or folder, and browse
+  item details.
+* Copy fields, reveal secrets, and generate TOTP codes locally. Copied content
+  is cleared after 30 seconds if the clipboard still contains that value.
+* Open a compact password search with `Ctrl+K`, the tray menu, or
+  `rbw-gui --search`; select a result and press Enter to copy its password.
+* Sync or lock the vault from the window or Linux system tray. On supported
+  Linux desktops, locking the screen also locks the shared agent.
+* Choose a system, light, or dark appearance, configure tray behavior, and
+  enable or disable website icons in Settings.
+
+![rbw-gui settings showing appearance, tray behavior, website icons, and security options](gui/gui.png)
+
+Build the CLI, agent, and GUI from the repository root:
+
+```sh
+cargo build --locked --bins
+cargo build --locked -p rbw-gui
+./target/debug/rbw-gui
+```
+
+Configure your account with `rbw config`, then run `rbw login` and `rbw sync`
+before opening the GUI. A graphical session and the GPUI build dependencies
+are required; the desktop client has been smoke-tested on KDE Wayland.
+Account setup and vault editing use the CLI. See the [GUI documentation](gui/README.md)
+for dependencies, desktop launcher installation, shortcuts, and tray behavior.
+
+## Configuration
 
 Configuration options are set using the `rbw config` command. Available
 configuration options:
